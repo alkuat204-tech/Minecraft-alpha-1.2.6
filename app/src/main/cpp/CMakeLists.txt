@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.18)
+project(kubdala C CXX)
+add_library(glue STATIC ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
+target_include_directories(glue PUBLIC ${ANDROID_NDK}/sources/android/native_app_glue)
+add_library(kubdala SHARED main.cpp)
+set_target_properties(kubdala PROPERTIES CXX_STANDARD 17)
+target_link_options(kubdala PRIVATE -u ANativeActivity_onCreate)
+target_link_libraries(kubdala glue android log EGL GLESv2)

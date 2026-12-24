@@ -1,0 +1,14 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'kz.kubdala'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'kz.kubdala'
+        minSdk 21
+        targetSdk 34
+        versionCode 2
+        versionName '0.2'
+        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
+    }
+    externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt' } }
+}
