@@ -10,7 +10,6 @@
 
 constexpr int CS = 16, NX = WX / CS, NZ = WZ / CS, VIEW = 3; // VIEW: дальность в чанках
 struct Vertex { GLshort x, y, z, pad; GLubyte r, g, b, a; GLshort u, v; };
-static bool hasTex[BLOCKS];
 static GLuint tex;
 struct Chunk { GLuint vbo = 0; int count = 0; bool dirty = true; };
 
@@ -23,16 +22,15 @@ static EGLContext ctx = EGL_NO_CONTEXT;
 static GLuint prog; static GLint uMvp;
 static int W = 1, H = 1;
 static std::string savePath;
-static unsigned char atlas[256 * 16 * 4]; // клетка 0 белая, дальше по блоку на клетку
+static unsigned char atlas[256 * 256 * 4]; // клетка 0 белая
 
 // управление: левая половина - ходьба, правая - обзор/действие
 static int moveId = -1, lookId = -1, jumpId = -1;
 static float mx0, my0, mx, my, lx, ly, ltravel;
 static double ltime;
 static int slot = 0;
-static const uint8_t HOTBAR[6] = {DIRT, STONE, COBBLE, PLANKS, SAND, GRAVEL};
-static const float col[BLOCKS][3] = {{0,0,0},{120,190,70},{150,105,65},{135,135,145},{225,205,140},{125,85,45},{55,135,75},
-    {60,120,210},{105,105,110},{165,150,140},{200,160,100},{60,60,65},{205,160,130},{240,200,60},{90,220,215}};
+static uint8_t HOTBAR[6] = {DIRT, STONE, COBBLE, PLANKS, SAND, GRAVEL};
+static bool picking = false;
 static bool placed;
 
 static double now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -50,24 +48,33 @@ static void build(int cx, int cz) {
     for (int y = 0; y < WY; y++) {
         uint8_t id = world.get(x, y, z);
         if (!id) continue;
-        float shade = .9f + World::hash(x, y, z, 5) * .1f; // свой "пиксельный" вид без текстур
+        const BlockInfo& b = INFO[id];
+        float shade = .92f + World::hash(x, y, z, 5) * .08f;
+        auto put = [&](int px, int py, int pz, int tile, int tu, int tv, float k, int rows) {
+            GLubyte l = GLubyte(255 * k);
+            v.push_back({GLshort(px), GLshort(py), GLshort(pz), 0, l, l, l, 255,
+                         GLshort(tile % 16 * 128 + (tu ? 127 : 1)), GLshort(tile / 16 * 128 + (tv ? rows * 128 - 1 : 1))});
+        };
+        static const int order[6] = {0,1,2,0,2,3}, back[6] = {0,2,1,0,3,2};
+        if (b.cross) { // растение: два накрест стоящих квадрата, видны с обеих сторон
+            static const int c[2][4][3] = {{{0,0,0},{0,1,0},{1,1,1},{1,0,1}}, {{1,0,0},{1,1,0},{0,1,1},{0,0,1}}};
+            for (int f = 0; f < 2; f++)
+                for (const int* o : {order, back})
+                    for (int j = 0; j < 6; j++) {
+                        int i = o[j];
+                        put(x + c[f][i][0], y + c[f][i][1] * b.height, z + c[f][i][2], b.side, i >= 2, 1 - c[f][i][1], shade, b.height);
+                    }
+            continue;
+        }
         for (int f = 0; f < 6; f++) {
             int ax = x + dir[f][0], ay = y + dir[f][1], az = z + dir[f][2];
-            // вода видна только на границе с воздухом, остальное - и сквозь воду
-            if (id == WATER ? (ay < 0 || world.get(ax, ay, az) != AIR || ax < 0 || az < 0 || ax >= WX || az >= WZ) : world.solid(ax, ay, az)) continue;
-            float k = light[f] * shade;
-            static const int order[6] = {0,1,2,0,2,3};
-            int tile = hasTex[id] ? id : 0;
-            const float white[3] = {255, 255, 255};
-            const float* base = tile ? white : col[id];
+            if (ax < 0 || az < 0 || ax >= WX || az >= WZ || ay < 0) continue;
+            uint8_t n = world.get(ax, ay, az);
+            if (id == WATER ? (n != AIR && !INFO[n].cross) : (INFO[n].opaque || (n == id && id != 0 && !b.opaque))) continue;
+            int tile = f == 2 ? b.top : f == 3 ? b.bottom : b.side;
             for (int i : order) {
                 const int* q = quad[f][i];
-                int tu = f < 2 ? q[2] : q[0];                       // по горизонтали
-                int tv = (f == 2 || f == 3) ? q[2] : 1 - q[1];      // сверху вниз
-                // в восьмых долях пикселя, с отступом от краёв клетки
-                GLshort su = GLshort(tile * 128 + (tu ? 127 : 1)), sv = GLshort(tv ? 127 : 1);
-                v.push_back({GLshort(x + q[0]), GLshort(y + q[1]), GLshort(z + q[2]), 0,
-                             GLubyte(base[0] * k), GLubyte(base[1] * k), GLubyte(base[2] * k), 255, su, sv});
+                put(x + q[0], y + q[1], z + q[2], tile, f < 2 ? q[2] : q[0], (f == 2 || f == 3) ? q[2] : 1 - q[1], light[f] * shade, 1);
             }
         }
     }
@@ -107,10 +114,10 @@ static bool initGL(ANativeWindow* win) {
     prog = glCreateProgram();
     glAttachShader(prog, shader(GL_VERTEX_SHADER,
         "uniform mat4 m; attribute vec3 p; attribute vec4 c; attribute vec2 t; varying vec2 uv; varying vec4 v; varying float d;"
-        "void main(){gl_Position=m*vec4(p,1.0); v=c; uv=t/vec2(2048.0,128.0); d=gl_Position.w;}"));
+        "void main(){gl_Position=m*vec4(p,1.0); v=c; uv=t/vec2(2048.0,2048.0); d=gl_Position.w;}"));
     glAttachShader(prog, shader(GL_FRAGMENT_SHADER,
         "precision mediump float; uniform sampler2D s; varying vec2 uv; varying vec4 v; varying float d;"
-        "void main(){vec3 k=v.rgb*texture2D(s,uv).rgb; float f=clamp((d-30.0)/18.0,0.0,1.0); gl_FragColor=vec4(mix(k,vec3(0.62,0.80,0.95),f),v.a);}"));
+        "void main(){vec4 x=texture2D(s,uv); if(x.a<0.5) discard; vec3 k=v.rgb*x.rgb; float f=clamp((d-30.0)/18.0,0.0,1.0); gl_FragColor=vec4(mix(k,vec3(0.62,0.80,0.95),f),v.a);}"));
     glBindAttribLocation(prog, 0, "p");
     glBindAttribLocation(prog, 1, "c");
     glBindAttribLocation(prog, 2, "t");
@@ -118,7 +125,7 @@ static bool initGL(ANativeWindow* win) {
     uMvp = glGetUniformLocation(prog, "m");
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -144,6 +151,20 @@ static void rect(float x, float y, float w, float h, int alpha, const float* rgb
     glVertexAttrib4f(1, rgb ? rgb[0] / 255 : 1.f, rgb ? rgb[1] / 255 : 1.f, rgb ? rgb[2] / 255 : 1.f, alpha / 255.f);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
+
+static void icon(int id, float x, float y, float size) {
+    const BlockInfo& b = INFO[id];
+    float u0 = b.side % 16 * 128 + 1, v0 = b.side / 16 * 128 + 1, u1 = u0 + 126, v1 = v0 + b.height * 128 - 2;
+    const float uv[] = {u0, v0, u1, v0, u0, v1, u1, v1};
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, uv);
+    rect(x + size * (b.height > 1 ? .25f : 0), y, b.height > 1 ? size * .5f : size, size, 255);
+    glDisableVertexAttribArray(2);
+}
+
+// список всех блоков: 16 в ряд
+constexpr int COLS = 16, ROWS = (BLOCKS - 1 + COLS - 1) / COLS;
+static float cell() { return std::fmin(W * .96f / COLS, H * .8f / ROWS); }
 
 static void draw() {
     eglQuerySurface(dpy, surf, EGL_WIDTH, &W);
@@ -205,15 +226,16 @@ static void draw() {
     float c = H * .11f, hx = W / 2.f - c * 3;
     for (int i = 0; i < 6; i++) {
         if (i == slot) rect(hx + i * c, H - c * 1.2f, c, c, 230);
-        int b = HOTBAR[i];
-        if (hasTex[b]) {
-            float u0 = b / 16.f * 2048, u1 = (b + 1) / 16.f * 2048;
-            const float uv[] = {u0 + 1, 1, u1 - 1, 1, u0 + 1, 127, u1 - 1, 127};
-            glEnableVertexAttribArray(2);
-            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, uv);
-        }
-        rect(hx + i * c + c * .1f, H - c * 1.1f, c * .8f, c * .8f, 255, hasTex[b] ? nullptr : col[b]);
-        glDisableVertexAttribArray(2);
+        icon(HOTBAR[i], hx + i * c + c * .1f, H - c * 1.1f, c * .8f);
+    }
+    // кнопка списка блоков: четыре квадратика справа вверху
+    for (int i = 0; i < 4; i++) rect(W - c * 1.3f + (i % 2) * c * .55f, c * .3f + (i / 2) * c * .55f, c * .45f, c * .45f, 200);
+    if (picking) {
+        float k = cell(), gx = (W - k * COLS) / 2, gy = H * .16f;
+        const float dark[3] = {0, 0, 0};
+        rect(0, 0, float(W), float(H), 180, dark);
+        for (int id = 1; id < BLOCKS; id++)
+            icon(id, gx + (id - 1) % COLS * k + k * .08f, gy + (id - 1) / COLS * k + k * .08f, k * .84f);
     }
     glDisable(GL_BLEND);
     eglSwapBuffers(dpy, surf);
@@ -232,7 +254,16 @@ static int32_t onInput(android_app*, AInputEvent* ev) {
         int id = AMotionEvent_getPointerId(ev, idx);
         float x = AMotionEvent_getX(ev, idx), y = AMotionEvent_getY(ev, idx), s = H * .2f;
         float c = H * .11f, hx = W / 2.f - c * 3;
-        if (y > H - c * 1.3f && x >= hx && x < hx + c * 6) slot = int((x - hx) / c);
+        if (picking) { // выбрать блок в текущую ячейку; касание мимо закрывает список
+            float k = cell(), gx = (W - k * COLS) / 2, gy = H * .16f;
+            if (x >= gx && x < gx + k * COLS && y >= gy) {
+                int n = int((y - gy) / k) * COLS + int((x - gx) / k) + 1;
+                if (n < BLOCKS) HOTBAR[slot] = uint8_t(n);
+            }
+            picking = false;
+        }
+        else if (x > W - c * 1.4f && y < c * 1.4f) { picking = true; moveId = lookId = jumpId = -1; }
+        else if (y > H - c * 1.3f && x >= hx && x < hx + c * 6) slot = int((x - hx) / c);
         else if (x > W - s * 1.3f && y > H - s * 1.3f) jumpId = id;
         else if (x < W / 2.f) { if (moveId < 0) { moveId = id; mx0 = mx = x; my0 = my = y; } }
         else if (lookId < 0) { lookId = id; lx = x; ly = y; ltravel = 0; ltime = now(); placed = false; }
@@ -282,8 +313,6 @@ void android_main(android_app* app) {
         AAsset_read(f, atlas, sizeof atlas);
         AAsset_close(f);
     }
-    for (int i = 1; i < BLOCKS; i++) hasTex[i] = atlas[i * 16 * 4 + 3] != 0;
-    for (int y = 0; y < 16; y++) std::fill(atlas + y * 256 * 4, atlas + y * 256 * 4 + 64, 255);
     player = Player();
     player.y = float(world.height(WX / 2, WZ / 2) + 1);
     double last = now();

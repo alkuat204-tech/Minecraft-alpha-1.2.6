@@ -3,8 +3,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cmath>
+#include "blocks.h"
 
-enum Block : uint8_t { AIR, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, WATER, COBBLE, GRAVEL, PLANKS, COAL, IRON, GOLD, CRYSTAL, BLOCKS };
+enum Block : uint8_t { AIR, GRASS, DIRT, STONE, SAND, WOOD, LEAVES, WATER, COBBLE, GRAVEL, PLANKS, COAL, IRON, GOLD, CRYSTAL };
 constexpr int WX = 128, WY = 48, WZ = 128;
 
 struct World {
@@ -14,7 +15,8 @@ struct World {
     uint8_t get(int x, int y, int z) const { return inside(x, y, z) ? b[(y * WZ + z) * WX + x] : uint8_t(AIR); }
     void set(int x, int y, int z, uint8_t v) { if (inside(x, y, z)) b[(y * WZ + z) * WX + x] = v; }
     // стены по краям и дно, чтобы не выпасть из мира
-    bool solid(int x, int y, int z) const { return x < 0 || z < 0 || x >= WX || z >= WZ || y < 0 || (get(x, y, z) != AIR && get(x, y, z) != WATER); }
+    bool solid(int x, int y, int z) const { return x < 0 || z < 0 || x >= WX || z >= WZ || y < 0 || cube(get(x, y, z)); }
+    static bool cube(uint8_t id) { return id != AIR && id != WATER && !INFO[id].cross; }
 
     // splitmix64: результат зависит только от сида и координат, а не от порядка
     static uint64_t mix(uint64_t v) {
@@ -56,6 +58,11 @@ struct World {
                     else if (r < .050f) id = COAL;
                     else if (r > .985f) id = GRAVEL;
                 }
+                if (id == STONE) {
+                    float n = noise(x / 11.f, y / 7.f, z / 11.f, seed + 4);
+                    if (n > .74f) id = B_GRANITE; else if (n < .22f) id = B_LIMESTONE;
+                    else if (y < 7) id = B_SLATE;
+                }
                 // пещеры не трогают дно и слой под водой
                 if (y > 1 && y <= h && (h > SEA || y < h - 3) && noise(x / 9.f, y / 6.f, z / 9.f, seed + 3) > .72f) id = AIR;
                 set(x, y, z, id);
@@ -68,6 +75,14 @@ struct World {
             for (int dx = -2; dx <= 2; dx++) for (int dz = -2; dz <= 2; dz++) for (int dy = 3; dy <= 6; dy++)
                 if (std::abs(dx) + std::abs(dz) + std::abs(dy - 4) < 4) set(x + dx, h + dy, z + dz, LEAVES);
             for (int dy = 1; dy <= 4; dy++) set(x, h + dy, z, WOOD);
+        }
+        static const uint8_t deco[5] = {B_GRASS1, B_GRASS3, B_DANDELION, B_OXEYE_DAISY, B_MUSHROOM_RED};
+        for (int x = 0; x < WX; x++) for (int z = 0; z < WZ; z++) {
+            float r = hash(x, 1, z, seed + 9);
+            int h = height(x, z);
+            if (h + 2 >= WY || get(x, h + 1, z) != AIR) continue;
+            if (get(x, h, z) == GRASS && r < .08f) set(x, h + 1, z, deco[int(r * 1000) % 5]);
+            if (get(x, h, z) == SAND && r < .01f) set(x, h + 1, z, r < .005f ? B_SAGEBRUSH : B_CACTUS_PRICKLYPEAR);
         }
     }
     bool save(const char* path) const {
@@ -117,7 +132,7 @@ struct Player {
         for (float t = 0; t < 6.f; t += .02f) {
             int ix = int(std::floor(x + dx * t)), iy = int(std::floor(y + 1.6f + dy * t)), iz = int(std::floor(z + dz * t));
             if (w.get(ix, iy, iz) != AIR && w.get(ix, iy, iz) != WATER) {
-                if (!place) { ex = ix; ey = iy; ez = iz; w.set(ix, iy, iz, AIR); return true; }
+                if (!place) { ex = ix; ey = iy; ez = iz; w.set(ix, iy, iz, AIR); if (INFO[w.get(ix, iy + 1, iz)].cross) w.set(ix, iy + 1, iz, AIR); return true; }
                 if (!World::inside(lx, ly, lz)) return false;
                 w.set(lx, ly, lz, place);
                 if (box(w, x, y, z)) { w.set(lx, ly, lz, AIR); return false; }
