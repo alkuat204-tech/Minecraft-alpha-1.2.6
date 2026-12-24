@@ -1,6 +1,7 @@
 #include <android_native_app_glue.h>
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
+#include <algorithm>
 #include <ctime>
 #include <random>
 #include <string>
@@ -8,7 +9,9 @@
 #include "world.h"
 
 constexpr int CS = 16, NX = WX / CS, NZ = WZ / CS, VIEW = 3; // VIEW: дальность в чанках
-struct Vertex { GLshort x, y, z, pad; GLubyte r, g, b, a; };
+struct Vertex { GLshort x, y, z, pad; GLubyte r, g, b, a; GLshort u, v; };
+static bool hasTex[BLOCKS];
+static GLuint tex;
 struct Chunk { GLuint vbo = 0; int count = 0; bool dirty = true; };
 
 static World world;
@@ -20,6 +23,7 @@ static EGLContext ctx = EGL_NO_CONTEXT;
 static GLuint prog; static GLint uMvp;
 static int W = 1, H = 1;
 static std::string savePath;
+static unsigned char atlas[256 * 16 * 4]; // клетка 0 белая, дальше по блоку на клетку
 
 // управление: левая половина - ходьба, правая - обзор/действие
 static int moveId = -1, lookId = -1, jumpId = -1;
@@ -53,9 +57,18 @@ static void build(int cx, int cz) {
             if (id == WATER ? (ay < 0 || world.get(ax, ay, az) != AIR || ax < 0 || az < 0 || ax >= WX || az >= WZ) : world.solid(ax, ay, az)) continue;
             float k = light[f] * shade;
             static const int order[6] = {0,1,2,0,2,3};
-            for (int i : order)
-                v.push_back({GLshort(x + quad[f][i][0]), GLshort(y + quad[f][i][1]), GLshort(z + quad[f][i][2]), 0,
-                             GLubyte(col[id][0] * k), GLubyte(col[id][1] * k), GLubyte(col[id][2] * k), 255});
+            int tile = hasTex[id] ? id : 0;
+            const float white[3] = {255, 255, 255};
+            const float* base = tile ? white : col[id];
+            for (int i : order) {
+                const int* q = quad[f][i];
+                int tu = f < 2 ? q[2] : q[0];                       // по горизонтали
+                int tv = (f == 2 || f == 3) ? q[2] : 1 - q[1];      // сверху вниз
+                // в восьмых долях пикселя, с отступом от краёв клетки
+                GLshort su = GLshort(tile * 128 + (tu ? 127 : 1)), sv = GLshort(tv ? 127 : 1);
+                v.push_back({GLshort(x + q[0]), GLshort(y + q[1]), GLshort(z + q[2]), 0,
+                             GLubyte(base[0] * k), GLubyte(base[1] * k), GLubyte(base[2] * k), 255, su, sv});
+            }
         }
     }
     Chunk& c = chunks[cx][cz];
@@ -93,15 +106,23 @@ static bool initGL(ANativeWindow* win) {
     if (!eglMakeCurrent(dpy, surf, surf, ctx)) return false;
     prog = glCreateProgram();
     glAttachShader(prog, shader(GL_VERTEX_SHADER,
-        "uniform mat4 m; attribute vec3 p; attribute vec4 c; varying vec4 v; varying float d;"
-        "void main(){gl_Position=m*vec4(p,1.0); v=c; d=gl_Position.w;}"));
+        "uniform mat4 m; attribute vec3 p; attribute vec4 c; attribute vec2 t; varying vec2 uv; varying vec4 v; varying float d;"
+        "void main(){gl_Position=m*vec4(p,1.0); v=c; uv=t/vec2(2048.0,128.0); d=gl_Position.w;}"));
     glAttachShader(prog, shader(GL_FRAGMENT_SHADER,
-        "precision mediump float; varying vec4 v; varying float d;"
-        "void main(){float f=clamp((d-30.0)/18.0,0.0,1.0); gl_FragColor=vec4(mix(v.rgb,vec3(0.62,0.80,0.95),f),v.a);}"));
+        "precision mediump float; uniform sampler2D s; varying vec2 uv; varying vec4 v; varying float d;"
+        "void main(){vec3 k=v.rgb*texture2D(s,uv).rgb; float f=clamp((d-30.0)/18.0,0.0,1.0); gl_FragColor=vec4(mix(k,vec3(0.62,0.80,0.95),f),v.a);}"));
     glBindAttribLocation(prog, 0, "p");
     glBindAttribLocation(prog, 1, "c");
+    glBindAttribLocation(prog, 2, "t");
     glLinkProgram(prog);
     uMvp = glGetUniformLocation(prog, "m");
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     for (auto& row : chunks) for (auto& c : row) c = Chunk();
     return true;
 }
@@ -150,6 +171,8 @@ static void draw() {
 
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(2);
+    glBindTexture(GL_TEXTURE_2D, tex);
     int pcx = int(player.x) / CS, pcz = int(player.z) / CS, budget = 2;
     for (int cx = 0; cx < NX; cx++) for (int cz = 0; cz < NZ; cz++) {
         if (std::abs(cx - pcx) > VIEW || std::abs(cz - pcz) > VIEW) continue;
@@ -161,6 +184,7 @@ static void draw() {
         glBindBuffer(GL_ARRAY_BUFFER, c.vbo);
         glVertexAttribPointer(0, 3, GL_SHORT, GL_FALSE, sizeof(Vertex), (void*)0);
         glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), (void*)8);
+        glVertexAttribPointer(2, 2, GL_SHORT, GL_FALSE, sizeof(Vertex), (void*)12);
         glDrawArrays(GL_TRIANGLES, 0, c.count);
     }
 
@@ -172,6 +196,8 @@ static void draw() {
     const float id[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     glUniformMatrix4fv(uMvp, 1, GL_FALSE, id);
     glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glVertexAttrib2f(2, 64.f, 64.f); // белая клетка для прицела и кнопок
     float s = H * .2f;
     rect(W / 2.f - 12, H / 2.f - 2, 24, 4, 200);
     rect(W / 2.f - 2, H / 2.f - 12, 4, 24, 200);
@@ -179,7 +205,15 @@ static void draw() {
     float c = H * .11f, hx = W / 2.f - c * 3;
     for (int i = 0; i < 6; i++) {
         if (i == slot) rect(hx + i * c, H - c * 1.2f, c, c, 230);
-        rect(hx + i * c + c * .1f, H - c * 1.1f, c * .8f, c * .8f, 255, col[HOTBAR[i]]);
+        int b = HOTBAR[i];
+        if (hasTex[b]) {
+            float u0 = b / 16.f * 2048, u1 = (b + 1) / 16.f * 2048;
+            const float uv[] = {u0 + 1, 1, u1 - 1, 1, u0 + 1, 127, u1 - 1, 127};
+            glEnableVertexAttribArray(2);
+            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 0, uv);
+        }
+        rect(hx + i * c + c * .1f, H - c * 1.1f, c * .8f, c * .8f, 255, hasTex[b] ? nullptr : col[b]);
+        glDisableVertexAttribArray(2);
     }
     glDisable(GL_BLEND);
     eglSwapBuffers(dpy, surf);
@@ -243,6 +277,13 @@ void android_main(android_app* app) {
         uint64_t seed = (uint64_t(rd()) << 32) | rd();
         world.generate(seed);
     }
+    std::fill(atlas, atlas + sizeof atlas, 0);
+    if (AAsset* f = AAssetManager_open(app->activity->assetManager, "atlas.rgba", AASSET_MODE_BUFFER)) {
+        AAsset_read(f, atlas, sizeof atlas);
+        AAsset_close(f);
+    }
+    for (int i = 1; i < BLOCKS; i++) hasTex[i] = atlas[i * 16 * 4 + 3] != 0;
+    for (int y = 0; y < 16; y++) std::fill(atlas + y * 256 * 4, atlas + y * 256 * 4 + 64, 255);
     player = Player();
     player.y = float(world.height(WX / 2, WZ / 2) + 1);
     double last = now();
